@@ -1,0 +1,16 @@
+services:
+  nya-relay:
+    image: ghcr.io/stevennight/nyaremotecontrol-relay:latest
+    container_name: nya-relay
+    restart: unless-stopped
+    ports:
+      - "47110:47110/udp"
+      - "47110:47110/tcp"
+      # Optional secondary UDP probe port for fast (~300ms) Symmetric NAT detection on single-relay setups:
+      - "47111:47111/udp"
+    environment:
+      # Replace with your own strong random secret(s); comma-separated for multiple tokens:
+      NYA_RELAY_TOKENS: "change-me-to-a-strong-random-secret"
+      # Per-session bandwidth cap in kbit/s (20000 = 20 Mbps, 0 = unlimited):
+      NYA_RELAY_MAX_SESSION_KBPS: "20000"
+      NYA_RELAY_LOG: "info"
