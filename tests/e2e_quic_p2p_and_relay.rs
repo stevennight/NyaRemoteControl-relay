@@ -9,7 +9,7 @@ use nya_transport::connect::{
 };
 use nya_transport::identity::peer_fingerprint;
 use nya_transport::relay_host::{HostRelayAgent, HostRelaySettings};
-use nya_transport::{Identity, MuxUdpSocket, PathKind, RelayNodeConfig, RouteMode};
+use nya_transport::{Identity, MuxUdpSocket, PathKind, RelayNodeConfig, RelayTransport, RouteMode};
 
 async fn echo_host_loop(server: nya_transport::quinn::Endpoint, mux: std::sync::Arc<MuxUdpSocket>) {
     while let Some(inc) = server.accept().await {
@@ -20,9 +20,10 @@ async fn echo_host_loop(server: nya_transport::quinn::Endpoint, mux: std::sync::
             while let Ok((mut s, mut r)) = conn.accept_bi().await {
                 let Ok(payload) = r.read_to_end(8 << 20).await else { break };
                 let reply = format!(
-                    "len={};direct={};cap={:?}",
+                    "len={};direct={};tcp={};cap={:?}",
                     payload.len(),
                     host_seen_path.is_direct(),
+                    host_seen_path.via_tcp(),
                     host_seen_path.relay_cap_kbps()
                 );
                 let _ = s.write_all(reply.as_bytes()).await;
@@ -77,6 +78,7 @@ async fn full_e2e_discovery_multi_relay_failover_udp_tcp_p2p_and_direct_priority
             server_name: "Home Workstation".into(),
             platform: "macos".into(),
             listen_port: host_addr.port(),
+            transport: RelayTransport::Auto,
         },
     );
 
@@ -140,25 +142,27 @@ async fn full_e2e_discovery_multi_relay_failover_udp_tcp_p2p_and_direct_priority
         s.write_all(&vec![0x5Au8; 256 * 1024]).await.unwrap();
         s.finish().unwrap();
         let resp = String::from_utf8(r.read_to_end(1024).await.unwrap()).unwrap();
-        assert_eq!(resp, "len=262144;direct=false;cap=Some(15000)");
+        assert_eq!(resp, "len=262144;direct=false;tcp=false;cap=Some(15000)");
         sess.conn.close(0u32.into(), b"done");
     }
 
-    // 3. Pure TCP blind relay (`NYARLY1`) fallback.
-    {
+    // 3. End-to-end dual-TCP blind relay (`NYARLY1`) while host remains in `Auto` (UDP registered!):
+    //    both `TransportPref::Tcp` AND `TransportPref::Auto { prefer_tcp: true }` must upgrade
+    //    BOTH client<->relay and relay<->host legs to TCP.
+    for tr in [TransportPref::Tcp, TransportPref::Auto { prefer_tcp: true }] {
         let sess = connect_smart(
             ConnectPlan {
                 direct_targets: vec![fp_placeholder.clone()],
                 pinned: Some(host_fp),
                 relays: relays_cfg.clone(),
-                route_mode: RouteMode::Relay,
+                route_mode: RouteMode::P2p,
                 preferred_relay: None,
-                transport: TransportPref::Tcp,
+                transport: tr,
             },
             &client_id,
         )
         .await
-        .expect("TCP relay should succeed");
+        .expect("End-to-end TCP relay should succeed");
 
         assert!(matches!(
             sess.path,
@@ -171,7 +175,7 @@ async fn full_e2e_discovery_multi_relay_failover_udp_tcp_p2p_and_direct_priority
         s.write_all(b"hello-tcp-relay").await.unwrap();
         s.finish().unwrap();
         let resp = String::from_utf8(r.read_to_end(1024).await.unwrap()).unwrap();
-        assert!(resp.starts_with("len=15;direct=false;"));
+        assert_eq!(resp, "len=15;direct=false;tcp=true;cap=Some(15000)");
         sess.conn.close(0u32.into(), b"done");
     }
 
@@ -179,7 +183,7 @@ async fn full_e2e_discovery_multi_relay_failover_udp_tcp_p2p_and_direct_priority
     {
         let sess = connect_smart(
             ConnectPlan {
-                direct_targets: vec![fp_placeholder],
+                direct_targets: vec![fp_placeholder.clone()],
                 pinned: Some(host_fp),
                 relays: relays_cfg.clone(),
                 route_mode: RouteMode::P2p,
@@ -207,7 +211,7 @@ async fn full_e2e_discovery_multi_relay_failover_udp_tcp_p2p_and_direct_priority
             ConnectPlan {
                 direct_targets: vec![host_addr.to_string()],
                 pinned: Some(host_fp),
-                relays: relays_cfg,
+                relays: relays_cfg.clone(),
                 route_mode: RouteMode::Auto,
                 preferred_relay: None,
                 transport: TransportPref::Auto { prefer_tcp: false },
@@ -223,6 +227,59 @@ async fn full_e2e_discovery_multi_relay_failover_udp_tcp_p2p_and_direct_priority
             t0.elapsed() < Duration::from_millis(120),
             "LAN direct must win inside Tier 1 window"
         );
+        sess.conn.close(0u32.into(), b"done");
+    }
+
+    // 6. Host forced `RelayTransport::Tcp`: registers purely via TCP (`TCP 在线`) and serves
+    //    sessions over TCP on the host leg even if client connects with default `Auto`.
+    {
+        agent.update(HostRelaySettings {
+            relays: relays_cfg.clone(),
+            discovery_key: "my-private-book".into(),
+            server_name: "Home Workstation".into(),
+            platform: "macos".into(),
+            listen_port: host_addr.port(),
+            transport: RelayTransport::Tcp,
+        });
+        for _ in 0..40 {
+            if agent
+                .statuses()
+                .iter()
+                .any(|s| s.state == "online" && s.message == "TCP 在线")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            agent
+                .statuses()
+                .iter()
+                .any(|s| s.state == "online" && s.message == "TCP 在线"),
+            "host should report TCP 在线: {:?}",
+            agent.statuses()
+        );
+
+        let sess = connect_smart(
+            ConnectPlan {
+                direct_targets: vec![fp_placeholder],
+                pinned: Some(host_fp),
+                relays: relays_cfg,
+                route_mode: RouteMode::Relay,
+                preferred_relay: None,
+                transport: TransportPref::Tcp,
+            },
+            &client_id,
+        )
+        .await
+        .expect("Host forced-TCP relay session should succeed");
+
+        assert!(sess.path.via_tcp());
+        let (mut s, mut r) = sess.conn.open_bi().await.unwrap();
+        s.write_all(b"forced-host-tcp").await.unwrap();
+        s.finish().unwrap();
+        let resp = String::from_utf8(r.read_to_end(1024).await.unwrap()).unwrap();
+        assert_eq!(resp, "len=15;direct=false;tcp=true;cap=Some(15000)");
         sess.conn.close(0u32.into(), b"done");
     }
 

@@ -16,13 +16,13 @@ use nya_relay_proto::{
     TCP_SIGNAL_PREAMBLE,
 };
 use rand::RngCore;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
 
 /// Maximum queued bytes per TCP relay leg before dropping blind `0x1A` packets
-/// (matches `tcptunnel::QUEUE_LIMIT` so TCP never buffer-bloats QUIC).
-pub const TCP_QUEUE_LIMIT: usize = 256 * 1024;
+/// (matches `tcptunnel::QUEUE_LIMIT` so TCP never buffer-bloats QUIC while absorbing keyframe bursts).
+pub const TCP_QUEUE_LIMIT: usize = 512 * 1024;
 /// Idle timeout for allocated `0x1A` relay sessions.
 pub const SESSION_TTL_SECS: u64 = 60;
 
@@ -129,6 +129,8 @@ struct HostRecord {
 struct RelaySession {
     client_leg: Option<PeerLeg>,
     host_leg: Option<PeerLeg>,
+    /// Deferred `RelayReady` held briefly while a UDP-registered host establishes its TCP leg.
+    pending_ready: Option<OutboundAction>,
     limiter: Option<TokenBucket>,
     last_active: Instant,
 }
@@ -321,7 +323,8 @@ async fn handle_tcp_client(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let _ = tcp.set_nodelay(true);
-    let (mut r, w) = tcp.into_split();
+    let (r_raw, w) = tcp.into_split();
+    let mut r = BufReader::with_capacity(64 * 1024, r_raw);
     let mut preamble = [0u8; 8];
     if tokio::time::timeout(Duration::from_secs(5), r.read_exact(&mut preamble))
         .await
@@ -422,7 +425,7 @@ async fn dispatch_actions(udp_main: &UdpSocket, actions: Vec<OutboundAction>) {
 
 async fn handle_incoming_packet(
     state: &Arc<Mutex<RelayState>>,
-    udp_main: &UdpSocket,
+    udp_main: &Arc<UdpSocket>,
     pkt: &[u8],
     udp_peer: Option<SocketAddr>,
     tcp_peer: Option<&TcpOut>,
@@ -505,7 +508,7 @@ async fn handle_incoming_packet(
             mac,
             body,
         } => {
-            let actions = process_auth_message(
+            let (actions, deferred) = process_auth_message(
                 state,
                 sender_leg,
                 udp_peer,
@@ -517,6 +520,32 @@ async fn handle_incoming_packet(
             );
             if !actions.is_empty() {
                 dispatch_actions(udp_main, actions).await;
+            }
+            if let Some((sid, retry_incoming)) = deferred {
+                let st_c = state.clone();
+                let udp_c = udp_main.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    let still_pending = {
+                        let guard = st_c.lock().unwrap();
+                        guard
+                            .sessions
+                            .get(&sid)
+                            .is_some_and(|s| s.pending_ready.is_some())
+                    };
+                    if !still_pending {
+                        return;
+                    }
+                    dispatch_actions(&udp_c, vec![retry_incoming]).await;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let fallback_ready = {
+                        let mut guard = st_c.lock().unwrap();
+                        guard.sessions.get_mut(&sid).and_then(|s| s.pending_ready.take())
+                    };
+                    if let Some(ready_act) = fallback_ready {
+                        dispatch_actions(&udp_c, vec![ready_act]).await;
+                    }
+                });
             }
         }
     }
@@ -532,7 +561,7 @@ fn process_auth_message(
     nonce: [u8; 12],
     mac: [u8; 32],
     body: &[u8],
-) -> Vec<OutboundAction> {
+) -> (Vec<OutboundAction>, Option<(u64, OutboundAction)>) {
     let now_sec = unix_now_secs();
     let now_inst = Instant::now();
     let mut guard = state.lock().unwrap();
@@ -546,17 +575,18 @@ fn process_auth_message(
         body,
     ) else {
         // Silently drop unauthenticated packets to prevent amplification/scanning.
-        return Vec::new();
+        return (Vec::new(), None);
     };
 
     if !guard.replay.check_and_insert(nonce, unix_sec, now_sec) {
-        return Vec::new();
+        return (Vec::new(), None);
     }
 
     let caller_token = guard.tokens[tok_idx].clone();
     let cap_kbps = guard.max_session_kbps;
     let probe_port = guard.probe_port;
     let mut out = Vec::new();
+    let mut deferred = None;
 
     match msg {
         SignalMsg::Ping { nonce: ping_nonce } => {
@@ -750,16 +780,24 @@ fn process_auth_message(
             req_id,
             target_fp,
             client_fp,
+            prefer_tcp,
         } => {
+            let want_tcp = prefer_tcp || matches!(sender_leg, PeerLeg::Tcp(_));
             let host_info = guard
                 .hosts
                 .get(&target_fp)
                 .filter(|h| now_inst.saturating_duration_since(h.last_seen).as_secs() <= HOST_TTL_SECS)
                 .and_then(|h| {
-                    let leg = h
-                        .udp_addr
-                        .map(PeerLeg::Udp)
-                        .or_else(|| h.tcp.clone().map(PeerLeg::Tcp))?;
+                    let leg = if want_tcp {
+                        h.tcp
+                            .clone()
+                            .map(PeerLeg::Tcp)
+                            .or_else(|| h.udp_addr.map(PeerLeg::Udp))?
+                    } else {
+                        h.udp_addr
+                            .map(PeerLeg::Udp)
+                            .or_else(|| h.tcp.clone().map(PeerLeg::Tcp))?
+                    };
                     Some((guard.tokens[h.token_idx].clone(), leg))
                 });
 
@@ -770,26 +808,14 @@ fn process_auth_message(
                         break cand;
                     }
                 };
-                guard.sessions.insert(
-                    session_id,
-                    RelaySession {
-                        client_leg: Some(sender_leg.clone()),
-                        host_leg: Some(host_leg.clone()),
-                        limiter: TokenBucket::new(cap_kbps),
-                        last_active: now_inst,
-                    },
-                );
 
                 let incoming = SignalMsg::RelayIncoming {
                     session_id,
                     client_fp,
                     relay_cap_kbps: cap_kbps,
+                    prefer_tcp: want_tcp,
                 };
-                out.push(OutboundAction {
-                    target: host_leg,
-                    bytes: encode_signal_msg(&host_tok, &incoming),
-                    is_relay_data: false,
-                });
+                let incoming_bytes = encode_signal_msg(&host_tok, &incoming);
 
                 let ready = SignalMsg::RelayReady {
                     req_id,
@@ -798,9 +824,45 @@ fn process_auth_message(
                     relay_cap_kbps: cap_kbps,
                     message: String::new(),
                 };
-                out.push(OutboundAction {
-                    target: sender_leg,
+                let ready_act = OutboundAction {
+                    target: sender_leg.clone(),
                     bytes: encode_signal_msg(&caller_token, &ready),
+                    is_relay_data: false,
+                };
+
+                // When TCP is requested (`want_tcp`) and the host is currently only registered on UDP,
+                // hold `RelayReady` briefly until the host binds its new TCP leg via `RelayBind` so
+                // even the very first QUIC packet travels end-to-end over TCP.
+                let wait_for_host_tcp = want_tcp && matches!(host_leg, PeerLeg::Udp(_));
+                let pending_ready = if wait_for_host_tcp {
+                    deferred = Some((
+                        session_id,
+                        OutboundAction {
+                            target: host_leg.clone(),
+                            bytes: incoming_bytes.clone(),
+                            is_relay_data: false,
+                        },
+                    ));
+                    Some(ready_act)
+                } else {
+                    out.push(ready_act);
+                    None
+                };
+
+                guard.sessions.insert(
+                    session_id,
+                    RelaySession {
+                        client_leg: Some(sender_leg),
+                        host_leg: Some(host_leg.clone()),
+                        pending_ready,
+                        limiter: TokenBucket::new(cap_kbps),
+                        last_active: now_inst,
+                    },
+                );
+
+                out.push(OutboundAction {
+                    target: host_leg,
+                    bytes: incoming_bytes,
                     is_relay_data: false,
                 });
             } else {
@@ -823,9 +885,11 @@ fn process_auth_message(
             session_id,
             is_host,
         } => {
+            let mut flushed_ready = None;
             let ok = if let Some(sess) = guard.sessions.get_mut(&session_id) {
                 if is_host {
                     sess.host_leg = Some(sender_leg.clone());
+                    flushed_ready = sess.pending_ready.take();
                 } else {
                     sess.client_leg = Some(sender_leg.clone());
                 }
@@ -840,6 +904,9 @@ fn process_auth_message(
                 bytes: encode_signal_msg(&caller_token, &ack),
                 is_relay_data: false,
             });
+            if let Some(ready_act) = flushed_ready {
+                out.push(ready_act);
+            }
         }
 
         SignalMsg::ListGroup { group_id } => {
@@ -874,7 +941,7 @@ fn process_auth_message(
         _ => {}
     }
 
-    out
+    (out, deferred)
 }
 
 #[cfg(test)]
@@ -1045,6 +1112,7 @@ mod tests {
                         req_id: 888,
                         target_fp: fp,
                         client_fp: [0x99; 32],
+                        prefer_tcp: false,
                     },
                 ),
                 relay_addr,
