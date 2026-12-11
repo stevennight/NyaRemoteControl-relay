@@ -11,6 +11,6 @@ services:
     environment:
       # Replace with your own strong random secret(s); comma-separated for multiple tokens:
       NYA_RELAY_TOKENS: "change-me-to-a-strong-random-secret"
-      # Per-session bandwidth cap in kbit/s (20000 = 20 Mbps, 0 = unlimited):
-      NYA_RELAY_MAX_SESSION_KBPS: "20000"
+      # Per-session bandwidth cap in kbit/s (0 = unlimited, e.g. 20000 = 20 Mbps):
+      NYA_RELAY_MAX_SESSION_KBPS: "0"
       NYA_RELAY_LOG: "info"

@@ -1,7 +1,7 @@
 [package]
 name = "nya-relay"
 description = "Stateless P2P hole-punching coordinator and blind QUIC relay for NyaRemoteControl"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -11,6 +11,7 @@ nya-relay-proto = { path = "../common/crates/nya-relay-proto" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 rand = "0.8"
+socket2 = "0.5"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

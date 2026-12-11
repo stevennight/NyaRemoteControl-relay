@@ -30,8 +30,8 @@ struct Args {
     #[arg(long = "token", env = "NYA_RELAY_TOKENS", value_delimiter = ',', required = true)]
     tokens: Vec<String>,
 
-    /// Maximum bitrate per relayed session in kbit/s (`0` = unlimited).
-    #[arg(long, env = "NYA_RELAY_MAX_SESSION_KBPS", default_value_t = 20_000)]
+    /// Maximum bitrate per relayed session in kbit/s (`0` = unlimited, recommended for self-hosted relays).
+    #[arg(long, env = "NYA_RELAY_MAX_SESSION_KBPS", default_value_t = 0)]
     max_session_kbps: u32,
 
     /// Log level (`error`, `warn`, `info`, `debug`).

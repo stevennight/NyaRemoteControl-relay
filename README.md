@@ -25,5 +25,5 @@ services:
       - "47111:47111/udp" # 可选：单节点部署时加速对称型 NAT 判定
     environment:
       NYA_RELAY_TOKENS: "your-strong-random-secret"
-      NYA_RELAY_MAX_SESSION_KBPS: "20000" # 20 Mbps，设为 0 不限速
+      NYA_RELAY_MAX_SESSION_KBPS: "0" # 0 = 不限速（自建推荐）；如需单会话限速可填如 20000 (20 Mbps)
 ```

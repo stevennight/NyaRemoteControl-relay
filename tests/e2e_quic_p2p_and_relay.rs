@@ -137,6 +137,9 @@ async fn full_e2e_discovery_multi_relay_failover_udp_tcp_p2p_and_direct_priority
             }
         ));
         assert_eq!(sess.path.clamp_video_kbps(50_000), 12_750);
+        // With FEC datagrams active (up to +50% parity), video ceiling is clamped to 56%
+        // so 8_400 * 1.50 = 12_600 kbps <= 85% of the 15_000 kbps relay token bucket!
+        assert_eq!(sess.path.clamp_video_kbps_with_fec(50_000, true), 8_400);
 
         let (mut s, mut r) = sess.conn.open_bi().await.unwrap();
         s.write_all(&vec![0x5Au8; 256 * 1024]).await.unwrap();

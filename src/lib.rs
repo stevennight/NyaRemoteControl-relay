@@ -52,6 +52,14 @@ impl TcpOut {
         self.tx.send(frame).is_ok()
     }
 
+    fn send_relay_data_slice(&self, pkt: &[u8]) -> bool {
+        if self.queued.load(Ordering::Relaxed) + pkt.len() > TCP_QUEUE_LIMIT {
+            return true; // actively drop like UDP when congested
+        }
+        self.queued.fetch_add(pkt.len(), Ordering::Relaxed);
+        self.tx.send(pkt.to_vec()).is_ok()
+    }
+
     fn send_relay_data(&self, frame: Vec<u8>) -> bool {
         if self.queued.load(Ordering::Relaxed) + frame.len() > TCP_QUEUE_LIMIT {
             return true; // actively drop like UDP when congested
@@ -90,8 +98,8 @@ impl TokenBucket {
             return None;
         }
         let rate = (kbps as f64) * 1000.0 / 8.0;
-        // Allow at least 64 KB (or 250ms of rate) burst for QUIC handshake & IDR bursts.
-        let burst = (rate * 0.25).max(65_536.0);
+        // Allow at least 1 MB (or 1.0s of rate) burst so 2K/4K IDR keyframes never tail-drop.
+        let burst = (rate * 1.0).max(1_048_576.0);
         Some(Self {
             rate_bytes_per_sec: rate,
             burst_bytes: burst,
@@ -167,17 +175,37 @@ fn rand_u64_nonzero() -> u64 {
     }
 }
 
+fn bind_relay_udp_socket(bind: SocketAddr) -> Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
+    if bind.is_ipv6() {
+        let _ = sock.set_only_v6(false);
+    }
+    // Linux default SO_RCVBUF is ~208 KB, which drops 2K/4K IDR keyframe bursts from a 4 MB host socket.
+    for size in [4 << 20, 2 << 20, 1 << 20] {
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [4 << 20, 2 << 20, 1 << 20] {
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&bind.into())
+        .with_context(|| format!("bind primary UDP {bind}"))?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    Ok(UdpSocket::from_std(std_sock)?)
+}
+
 pub async fn spawn_server(mut opts: ServerOptions) -> Result<RunningRelay> {
     opts.tokens.retain(|t| !t.trim().is_empty());
     if opts.tokens.is_empty() {
         bail!("at least one non-empty relay token (--token / NYA_RELAY_TOKENS) is required");
     }
 
-    let udp_main = Arc::new(
-        UdpSocket::bind(opts.listen)
-            .await
-            .with_context(|| format!("bind primary UDP {}", opts.listen))?,
-    );
+    let udp_main = Arc::new(bind_relay_udp_socket(opts.listen)?);
     let actual_addr = udp_main.local_addr()?;
 
     let tcp_listener = TcpListener::bind(actual_addr)
@@ -437,7 +465,7 @@ async fn handle_incoming_packet(
     };
     let tcp_id = tcp_peer.map(|t| t.id);
 
-    // Fast path 1: `0x1A` blind relay QUIC packet forwarding.
+    // Fast path 1: `0x1A` blind relay QUIC packet forwarding (zero-alloc for UDP->UDP).
     if is_relay_data_packet(pkt) {
         let Some((sid, _)) = decode_relay_data(pkt) else {
             return;
@@ -474,15 +502,18 @@ async fn handle_incoming_packet(
             }
             dst
         };
-        dispatch_actions(
-            udp_main,
-            vec![OutboundAction {
-                target: forward_to,
-                bytes: pkt.to_vec(),
-                is_relay_data: true,
-            }],
-        )
-        .await;
+        match forward_to {
+            PeerLeg::Udp(addr) => {
+                if let Err(e) = udp_main.try_send_to(pkt, addr) {
+                    if e.kind() == std::io::ErrorKind::WouldBlock {
+                        let _ = udp_main.send_to(pkt, addr).await;
+                    }
+                }
+            }
+            PeerLeg::Tcp(tcp) => {
+                let _ = tcp.send_relay_data_slice(pkt);
+            }
+        }
         return;
     }
 
