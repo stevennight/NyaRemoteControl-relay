@@ -14,16 +14,16 @@
 
 ## 快速部署（Docker Compose）
 
+> **注意（P2P 打洞必看）**：在 Linux 服务器上部署时，**强烈建议使用 `network_mode: host`**，并在云安全组与系统防火墙放行 `47110/udp`、`47110/tcp`（以及可选的对称 NAT 探测端口 `47111/udp`）。若使用默认 Docker 网桥端口映射（`ports:`），部分环境的 `docker-proxy`、1Panel/UFW/firewalld `MASQUERADE` 或 IPv6 转发会将客户端真实公网源地址 SNAT 为容器网关内网 IP（如 `172.17.0.1`），导致中继 UDP 虽在线但 P2P 打洞无法获知真实公网端口。
+
 ```yaml
 services:
   nya-relay:
     image: ghcr.io/stevennight/nyaremotecontrol-relay:latest
     restart: unless-stopped
-    ports:
-      - "47110:47110/udp"
-      - "47110:47110/tcp"
-      - "47111:47111/udp" # 可选：单节点部署时加速对称型 NAT 判定
+    network_mode: host
     environment:
+      NYA_RELAY_LISTEN: "0.0.0.0:47110" # 如需同时监听 IPv4+IPv6 双栈可改为 "[::]:47110"
       NYA_RELAY_TOKENS: "your-strong-random-secret"
       NYA_RELAY_MAX_SESSION_KBPS: "0" # 0 = 不限速（自建推荐）；如需单会话限速可填如 20000 (20 Mbps)
 ```

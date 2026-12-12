@@ -2,7 +2,7 @@
 //! blind QUIC packet relay server (`nya-relay`).
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -175,6 +175,34 @@ fn rand_u64_nonzero() -> u64 {
     }
 }
 
+/// Unwrap IPv4-mapped IPv6 addresses (`[::ffff:a.b.c.d]:p` -> `a.b.c.d:p`) when `nya-relay`
+/// listens on dual-stack `[::]:47110`, so peers never receive mapped V6 addresses as `observed_addr`.
+fn canonical_udp_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(_) => addr,
+        SocketAddr::V6(mut v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => {
+                if (v6.ip().segments()[0] & 0xffc0) != 0xfe80 {
+                    v6.set_scope_id(0);
+                }
+                SocketAddr::V6(v6)
+            }
+        },
+    }
+}
+
+/// Convert a canonical peer `SocketAddr` back into the wire format required by `sock`
+/// (`a.b.c.d:p` -> `[::ffff:a.b.c.d]:p` when `sock_is_v6` is true).
+fn wire_udp_addr(sock_is_v6: bool, target: SocketAddr) -> SocketAddr {
+    if sock_is_v6 {
+        if let SocketAddr::V4(v4) = target {
+            return SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port());
+        }
+    }
+    target
+}
+
 fn bind_relay_udp_socket(bind: SocketAddr) -> Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
@@ -199,6 +227,21 @@ fn bind_relay_udp_socket(bind: SocketAddr) -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
+fn bind_relay_tcp_listener(bind: SocketAddr) -> Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::for_address(bind), Type::STREAM, Some(Protocol::TCP))?;
+    let _ = sock.set_reuse_address(true);
+    if bind.is_ipv6() {
+        let _ = sock.set_only_v6(false);
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&bind.into())
+        .with_context(|| format!("bind primary TCP {bind}"))?;
+    sock.listen(1024)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    Ok(TcpListener::from_std(std_listener)?)
+}
+
 pub async fn spawn_server(mut opts: ServerOptions) -> Result<RunningRelay> {
     opts.tokens.retain(|t| !t.trim().is_empty());
     if opts.tokens.is_empty() {
@@ -208,9 +251,7 @@ pub async fn spawn_server(mut opts: ServerOptions) -> Result<RunningRelay> {
     let udp_main = Arc::new(bind_relay_udp_socket(opts.listen)?);
     let actual_addr = udp_main.local_addr()?;
 
-    let tcp_listener = TcpListener::bind(actual_addr)
-        .await
-        .with_context(|| format!("bind primary TCP {actual_addr}"))?;
+    let tcp_listener = bind_relay_tcp_listener(actual_addr)?;
 
     // Best-effort secondary UDP probe port for single-node Symmetric NAT fast detection.
     let desired_probe = match opts.probe_port {
@@ -222,7 +263,7 @@ pub async fn spawn_server(mut opts: ServerOptions) -> Result<RunningRelay> {
     let mut udp_probe_sock = None;
     if let Some(p) = desired_probe {
         let probe_bind = SocketAddr::new(actual_addr.ip(), p);
-        match UdpSocket::bind(probe_bind).await {
+        match bind_relay_udp_socket(probe_bind) {
             Ok(s) => {
                 active_probe_port = s.local_addr().map(|a| a.port()).unwrap_or(p);
                 udp_probe_sock = Some(Arc::new(s));
@@ -248,6 +289,7 @@ pub async fn spawn_server(mut opts: ServerOptions) -> Result<RunningRelay> {
 
     // 1. Secondary NAT probe UDP loop (only answers `DirectFrame::NatProbe`).
     if let Some(probe_sock) = udp_probe_sock {
+        let probe_is_v6 = actual_addr.is_ipv6();
         let mut sh = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
@@ -255,10 +297,11 @@ pub async fn spawn_server(mut opts: ServerOptions) -> Result<RunningRelay> {
                 tokio::select! {
                     _ = sh.changed() => break,
                     res = probe_sock.recv_from(&mut buf) => {
-                        let Ok((n, peer)) = res else { continue };
+                        let Ok((n, raw_peer)) = res else { continue };
+                        let obs = canonical_udp_addr(raw_peer);
                         if let Ok(WireFrame::Direct(DirectFrame::NatProbe { nonce })) = parse_wire_frame(&buf[..n]) {
-                            let reply = encode_direct_frame(&DirectFrame::NatProbeReply { nonce, observed: peer });
-                            let _ = probe_sock.send_to(&reply, peer).await;
+                            let reply = encode_direct_frame(&DirectFrame::NatProbeReply { nonce, observed: obs });
+                            let _ = probe_sock.send_to(&reply, wire_udp_addr(probe_is_v6, obs)).await;
                         }
                     }
                 }
@@ -299,7 +342,7 @@ pub async fn spawn_server(mut opts: ServerOptions) -> Result<RunningRelay> {
                     res = udp.recv_from(&mut buf) => {
                         let Ok((n, peer)) = res else { continue };
                         let pkt = &buf[..n];
-                        handle_incoming_packet(&st, &udp, pkt, Some(peer), None).await;
+                        handle_incoming_packet(&st, &udp, pkt, Some(canonical_udp_addr(peer)), None).await;
                     }
                 }
             }
@@ -435,10 +478,11 @@ struct OutboundAction {
 }
 
 async fn dispatch_actions(udp_main: &UdpSocket, actions: Vec<OutboundAction>) {
+    let sock_is_v6 = udp_main.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
     for act in actions {
         match act.target {
             PeerLeg::Udp(addr) => {
-                let _ = udp_main.send_to(&act.bytes, addr).await;
+                let _ = udp_main.send_to(&act.bytes, wire_udp_addr(sock_is_v6, addr)).await;
             }
             PeerLeg::Tcp(tcp) => {
                 if act.is_relay_data {
@@ -504,9 +548,11 @@ async fn handle_incoming_packet(
         };
         match forward_to {
             PeerLeg::Udp(addr) => {
-                if let Err(e) = udp_main.try_send_to(pkt, addr) {
+                let sock_is_v6 = udp_main.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+                let dst = wire_udp_addr(sock_is_v6, addr);
+                if let Err(e) = udp_main.try_send_to(pkt, dst) {
                     if e.kind() == std::io::ErrorKind::WouldBlock {
-                        let _ = udp_main.send_to(pkt, addr).await;
+                        let _ = udp_main.send_to(pkt, dst).await;
                     }
                 }
             }
@@ -528,8 +574,9 @@ async fn handle_incoming_packet(
     match wire {
         WireFrame::Direct(DirectFrame::NatProbe { nonce }) => {
             if let Some(obs) = udp_peer {
+                let sock_is_v6 = udp_main.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
                 let reply = encode_direct_frame(&DirectFrame::NatProbeReply { nonce, observed: obs });
-                let _ = udp_main.send_to(&reply, obs).await;
+                let _ = udp_main.send_to(&reply, wire_udp_addr(sock_is_v6, obs)).await;
             }
         }
         WireFrame::Direct(_) => {}

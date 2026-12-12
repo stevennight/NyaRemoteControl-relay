@@ -3,12 +3,19 @@ services:
     image: ghcr.io/stevennight/nyaremotecontrol-relay:latest
     container_name: nya-relay
     restart: unless-stopped
-    ports:
-      - "47110:47110/udp"
-      - "47110:47110/tcp"
-      # Optional secondary UDP probe port for fast (~300ms) Symmetric NAT detection on single-relay setups:
-      - "47111:47111/udp"
+    # IMPORTANT (Linux): use `network_mode: host` so Docker bridge / docker-proxy / iptables MASQUERADE
+    # never SNATs peer UDP source IPs to `172.17.x.1` (which would prevent P2P UDP hole-punching!).
+    # Make sure UDP+TCP 47110 and UDP 47111 are allowed in your cloud security group / firewall.
+    network_mode: host
+    # On macOS / Windows Docker Desktop (where host networking is inside a VM), comment out
+    # `network_mode: host` above and uncomment `ports:` below instead:
+    # ports:
+    #   - "47110:47110/udp"
+    #   - "47110:47110/tcp"
+    #   - "47111:47111/udp"
     environment:
+      # Primary listen address (`0.0.0.0:47110` for IPv4, or `[::]:47110` for dual-stack IPv4+IPv6):
+      NYA_RELAY_LISTEN: "0.0.0.0:47110"
       # Replace with your own strong random secret(s); comma-separated for multiple tokens:
       NYA_RELAY_TOKENS: "change-me-to-a-strong-random-secret"
       # Per-session bandwidth cap in kbit/s (0 = unlimited, e.g. 20000 = 20 Mbps):
